@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.ll
+*.o
+a.out
+.tmp_test/
+.tmp_bench/
+out_test

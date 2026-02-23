@@ -1,0 +1,26 @@
+{
+	"name": "luaot",
+	"module": "src/index.ts",
+	"type": "module",
+	"private": true,
+	"scripts": {
+		"compile": "bun src/index.ts",
+		"test": "bun test",
+		"bench": "bun benchmarks/run_benchmarks.ts"
+	},
+	"devDependencies": {
+		"@types/bun": "latest"
+	},
+	"peerDependencies": {
+		"typescript": "^5.9.3"
+	},
+	"dependencies": {
+		"@types/luaparse": "^0.2.13",
+		"@types/node": "^25.3.0",
+		"llvm-bindings": "^0.4.2",
+		"luaparse": "^0.3.1"
+	},
+	"trustedDependencies": [
+		"llvm-bindings"
+	]
+}
