@@ -1,13 +1,20 @@
 import llvm from "llvm-bindings";
 import type * as ast from "luaparse";
 
+const TEMP_POOL_SIZE = 64;
+
 export class LLVMCodeGen {
 	private context: llvm.LLVMContext;
 	public module: llvm.Module;
 	private builder: llvm.IRBuilder;
 	private namedValues: Map<string, llvm.AllocaInst>;
 	private currentFunction: llvm.Function | null;
-	private functionStack: { func: llvm.Function; savedValues: Map<string, llvm.AllocaInst>; savedBlock: llvm.BasicBlock | null }[];
+	private functionStack: { func: llvm.Function; savedValues: Map<string, llvm.AllocaInst>; savedBlock: llvm.BasicBlock | null; savedPool: llvm.AllocaInst[]; savedIdx: number }[];
+	private runtimeFuncs: Map<string, llvm.Function>;
+	private luaValueType!: llvm.StructType;
+	private lvPtrType!: llvm.PointerType;
+	private tempPool: llvm.AllocaInst[] = [];
+	private tempIdx = 0;
 
 	constructor(moduleName: string) {
 		this.context = new llvm.LLVMContext();
@@ -16,28 +23,129 @@ export class LLVMCodeGen {
 		this.namedValues = new Map();
 		this.currentFunction = null;
 		this.functionStack = [];
+		this.runtimeFuncs = new Map();
 	}
 
 	public generate(chunk: ast.Chunk): void {
+		this.luaValueType = llvm.StructType.create(this.context, "LuaValue");
+		this.luaValueType.setBody([this.builder.getInt32Ty(), this.builder.getInt32Ty(), this.builder.getDoubleTy()]);
+		this.lvPtrType = llvm.PointerType.get(this.luaValueType, 0);
+
+		this.declareRuntimeFunctions();
+
 		const mainFuncType = llvm.FunctionType.get(this.builder.getInt32Ty(), [], false);
 		this.currentFunction = llvm.Function.Create(mainFuncType, llvm.Function.LinkageTypes.ExternalLinkage, "main", this.module);
-
 		const entry = llvm.BasicBlock.Create(this.context, "entry", this.currentFunction);
 		this.builder.SetInsertPoint(entry);
 
-		// Declare printf
-		const int8PtrType = this.builder.getInt8PtrTy();
-		const printfType = llvm.FunctionType.get(this.builder.getInt32Ty(), [int8PtrType], true);
-		llvm.Function.Create(printfType, llvm.Function.LinkageTypes.ExternalLinkage, "printf", this.module);
-
+		this.initTempPool();
 		this.visitStatements(chunk.body);
 		this.builder.CreateRet(this.builder.getInt32(0));
 	}
 
-	private visitStatements(statements: ast.Statement[]) {
-		for (const stmt of statements) {
-			this.visitStatement(stmt);
+	private initTempPool() {
+		this.tempPool = [];
+		this.tempIdx = 0;
+		for (let i = 0; i < TEMP_POOL_SIZE; i++) {
+			this.tempPool.push(this.builder.CreateAlloca(this.luaValueType, null, `t${i}`));
 		}
+	}
+
+	private declareRuntimeFunctions() {
+		const lvp = this.lvPtrType;
+		const i32 = this.builder.getInt32Ty();
+		const voidTy = this.builder.getVoidTy();
+		const i8Ptr = this.builder.getInt8PtrTy();
+		const dbl = this.builder.getDoubleTy();
+
+		const d = (name: string, ret: llvm.Type, params: llvm.Type[]) => {
+			const ft = llvm.FunctionType.get(ret, params, false);
+			const f = llvm.Function.Create(ft, llvm.Function.LinkageTypes.ExternalLinkage, name, this.module);
+			this.runtimeFuncs.set(name, f);
+		};
+
+		d("luaot_nil", voidTy, [lvp]);
+		d("luaot_number", voidTy, [lvp, dbl]);
+		d("luaot_string", voidTy, [lvp, i8Ptr]);
+		d("luaot_boolean", voidTy, [lvp, i32]);
+
+		d("luaot_add", voidTy, [lvp, lvp, lvp]);
+		d("luaot_sub", voidTy, [lvp, lvp, lvp]);
+		d("luaot_mul", voidTy, [lvp, lvp, lvp]);
+		d("luaot_div", voidTy, [lvp, lvp, lvp]);
+		d("luaot_mod", voidTy, [lvp, lvp, lvp]);
+		d("luaot_pow", voidTy, [lvp, lvp, lvp]);
+		d("luaot_neg", voidTy, [lvp, lvp]);
+		d("luaot_not", voidTy, [lvp, lvp]);
+
+		d("luaot_eq", voidTy, [lvp, lvp, lvp]);
+		d("luaot_neq", voidTy, [lvp, lvp, lvp]);
+		d("luaot_lt", voidTy, [lvp, lvp, lvp]);
+		d("luaot_le", voidTy, [lvp, lvp, lvp]);
+		d("luaot_gt", voidTy, [lvp, lvp, lvp]);
+		d("luaot_ge", voidTy, [lvp, lvp, lvp]);
+
+		d("luaot_concat", voidTy, [lvp, lvp, lvp]);
+		d("luaot_print", voidTy, [lvp, i32]);
+		d("luaot_tostring", voidTy, [lvp, lvp]);
+		d("luaot_tonumber", voidTy, [lvp, lvp]);
+		d("luaot_clock", voidTy, [lvp]);
+
+		d("luaot_table_new", voidTy, [lvp]);
+		d("luaot_table_get", voidTy, [lvp, lvp, lvp]);
+		d("luaot_table_set", voidTy, [lvp, lvp, lvp]);
+
+		d("luaot_is_truthy", i32, [lvp]);
+	}
+
+	private rt(name: string): llvm.Function {
+		const f = this.runtimeFuncs.get(name);
+		if (!f) throw new Error(`Runtime function not found: ${name}`);
+		return f;
+	}
+
+	private tmp(): llvm.AllocaInst {
+		const slot = this.tempPool[this.tempIdx % TEMP_POOL_SIZE]!;
+		this.tempIdx++;
+		return slot;
+	}
+
+	private alloc(name: string): llvm.AllocaInst {
+		return this.builder.CreateAlloca(this.luaValueType, null, name);
+	}
+
+	private makeNumber(n: number): llvm.AllocaInst {
+		const a = this.tmp();
+		this.builder.CreateCall(this.rt("luaot_number"), [a, llvm.ConstantFP.get(this.builder.getDoubleTy(), n)]);
+		return a;
+	}
+
+	private makeString(s: string): llvm.AllocaInst {
+		const a = this.tmp();
+		const gep = this.builder.CreateGlobalStringPtr(s);
+		this.builder.CreateCall(this.rt("luaot_string"), [a, gep]);
+		return a;
+	}
+
+	private makeBoolean(b: boolean): llvm.AllocaInst {
+		const a = this.tmp();
+		this.builder.CreateCall(this.rt("luaot_boolean"), [a, this.builder.getInt32(b ? 1 : 0)]);
+		return a;
+	}
+
+	private makeNil(): llvm.AllocaInst {
+		const a = this.tmp();
+		this.builder.CreateCall(this.rt("luaot_nil"), [a]);
+		return a;
+	}
+
+	private toBool(valPtr: llvm.Value): llvm.Value {
+		const truthyI32 = this.builder.CreateCall(this.rt("luaot_is_truthy"), [valPtr], "truthy");
+		return this.builder.CreateICmpNE(truthyI32, this.builder.getInt32(0), "cond");
+	}
+
+	private visitStatements(statements: ast.Statement[]) {
+		for (const stmt of statements) this.visitStatement(stmt);
 	}
 
 	private visitStatement(stmt: ast.Statement) {
@@ -66,33 +174,31 @@ export class LLVMCodeGen {
 			case "ReturnStatement":
 				this.visitReturnStatement(stmt as ast.ReturnStatement);
 				break;
+			case "DoStatement":
+				this.visitStatements((stmt as ast.DoStatement).body);
+				break;
 			default:
 				console.warn(`Unhandled statement type: ${stmt.type}`);
 		}
 	}
 
-	// ── Function Declarations ──
-
 	private visitFunctionDeclaration(stmt: ast.FunctionDeclaration) {
-		// Determine function name
 		let funcName: string;
-		if (stmt.identifier && stmt.identifier.type === "Identifier") {
-			funcName = stmt.identifier.name;
-		} else {
-			funcName = `__anon_${Date.now()}`;
-		}
+		if (stmt.identifier && stmt.identifier.type === "Identifier") funcName = stmt.identifier.name;
+		else funcName = `__anon_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
-		// All params are double for now
-		const paramTypes: llvm.Type[] = stmt.parameters.map(() => this.builder.getDoubleTy());
-		const funcType = llvm.FunctionType.get(this.builder.getDoubleTy(), paramTypes, false);
+		const paramTypes: llvm.Type[] = [this.lvPtrType];
+		for (let i = 0; i < stmt.parameters.length; i++) paramTypes.push(this.lvPtrType);
+		const funcType = llvm.FunctionType.get(this.builder.getVoidTy(), paramTypes, false);
 		const func = llvm.Function.Create(funcType, llvm.Function.LinkageTypes.ExternalLinkage, funcName, this.module);
 
-		// Save current context including insert block
 		const savedBlock = this.builder.GetInsertBlock();
 		this.functionStack.push({
 			func: this.currentFunction!,
 			savedValues: new Map(this.namedValues),
 			savedBlock,
+			savedPool: this.tempPool,
+			savedIdx: this.tempIdx,
 		});
 
 		this.currentFunction = func;
@@ -100,64 +206,60 @@ export class LLVMCodeGen {
 
 		const entry = llvm.BasicBlock.Create(this.context, "entry", func);
 		this.builder.SetInsertPoint(entry);
+		this.initTempPool();
 
-		// Bind parameters
 		for (let i = 0; i < stmt.parameters.length; i++) {
 			const param = stmt.parameters[i];
 			if (!param || param.type !== "Identifier") continue;
-			const alloca = this.builder.CreateAlloca(this.builder.getDoubleTy(), null, param.name);
-			this.builder.CreateStore(func.getArg(i), alloca);
-			this.namedValues.set(param.name, alloca);
+			const a = this.alloc(param.name);
+			const loaded = this.builder.CreateLoad(this.luaValueType, func.getArg(i + 1), "p");
+			this.builder.CreateStore(loaded, a);
+			this.namedValues.set(param.name, a);
 		}
 
 		this.visitStatements(stmt.body);
 
-		// If no return statement was encountered, add default return 0.0
 		const lastBB = this.builder.GetInsertBlock();
 		if (lastBB && !lastBB.getTerminator()) {
-			this.builder.CreateRet(llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0));
+			const retPtr = func.getArg(0);
+			this.builder.CreateCall(this.rt("luaot_nil"), [retPtr]);
+			this.builder.CreateRetVoid();
 		}
 
-		// Restore previous context
 		const prev = this.functionStack.pop()!;
 		this.currentFunction = prev.func;
 		this.namedValues = prev.savedValues;
-
-		// Restore insert point to where we were in the parent function
-		if (prev.savedBlock) {
-			this.builder.SetInsertPoint(prev.savedBlock);
-		}
+		this.tempPool = prev.savedPool;
+		this.tempIdx = prev.savedIdx;
+		if (prev.savedBlock) this.builder.SetInsertPoint(prev.savedBlock);
 	}
 
 	private visitReturnStatement(stmt: ast.ReturnStatement) {
+		const retPtr = this.currentFunction!.getArg(0);
 		if (stmt.arguments.length === 0) {
-			this.builder.CreateRet(llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0));
+			this.builder.CreateCall(this.rt("luaot_nil"), [retPtr]);
 		} else {
-			const val = this.visitExpression(stmt.arguments[0]!);
-			this.builder.CreateRet(val);
+			const valPtr = this.visitExpression(stmt.arguments[0]!);
+			const loaded = this.builder.CreateLoad(this.luaValueType, valPtr, "rv");
+			this.builder.CreateStore(loaded, retPtr);
 		}
+		this.builder.CreateRetVoid();
 	}
-
-	// ── Variables ──
 
 	private visitLocalStatement(stmt: ast.LocalStatement) {
 		for (let i = 0; i < stmt.variables.length; i++) {
 			const decl = stmt.variables[i];
 			if (!decl || decl.type !== "Identifier") continue;
-
 			const init = stmt.init.length > i ? stmt.init[i] : undefined;
-			const name = decl.name;
-
-			let initVal: llvm.Value;
+			const a = this.alloc(decl.name);
 			if (init) {
-				initVal = this.visitExpression(init);
+				const vp = this.visitExpression(init);
+				const loaded = this.builder.CreateLoad(this.luaValueType, vp, "iv");
+				this.builder.CreateStore(loaded, a);
 			} else {
-				initVal = llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0);
+				this.builder.CreateCall(this.rt("luaot_nil"), [a]);
 			}
-
-			const alloca = this.builder.CreateAlloca(initVal.getType(), null, name);
-			this.builder.CreateStore(initVal, alloca);
-			this.namedValues.set(name, alloca);
+			this.namedValues.set(decl.name, a);
 		}
 	}
 
@@ -165,79 +267,108 @@ export class LLVMCodeGen {
 		for (let i = 0; i < stmt.variables.length; i++) {
 			const variable = stmt.variables[i];
 			if (!variable) continue;
-
 			const init = stmt.init.length > i ? stmt.init[i] : undefined;
 
 			if (variable.type === "Identifier") {
-				const name = variable.name;
-				const val = init ? this.visitExpression(init) : llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0);
-
-				let alloca = this.namedValues.get(name);
-				if (!alloca) {
-					alloca = this.builder.CreateAlloca(val.getType(), null, name);
-					this.namedValues.set(name, alloca);
+				const vp = init ? this.visitExpression(init) : this.makeNil();
+				let a = this.namedValues.get(variable.name);
+				if (!a) {
+					a = this.alloc(variable.name);
+					this.namedValues.set(variable.name, a);
 				}
-
-				this.builder.CreateStore(val, alloca);
-			} else {
-				console.warn(`Unhandled assignment target type: ${variable.type}`);
+				const loaded = this.builder.CreateLoad(this.luaValueType, vp, "av");
+				this.builder.CreateStore(loaded, a);
+			} else if (variable.type === "IndexExpression") {
+				const tp = this.visitExpression(variable.base);
+				const kp = this.visitExpression(variable.index);
+				const vp = init ? this.visitExpression(init) : this.makeNil();
+				this.builder.CreateCall(this.rt("luaot_table_set"), [tp, kp, vp]);
 			}
 		}
 	}
-
-	// ── Calls ──
 
 	private visitCallStatement(stmt: ast.CallStatement) {
-		if (stmt.expression.type === "CallExpression") {
-			this.visitCallExpression(stmt.expression);
-		}
+		if (stmt.expression.type === "CallExpression") this.visitCallExpression(stmt.expression);
 	}
 
-	private visitCallExpression(expr: ast.CallExpression): llvm.Value {
+	private visitCallExpression(expr: ast.CallExpression): llvm.AllocaInst {
 		if (expr.base.type === "Identifier") {
-			const funcName = expr.base.name;
-
-			if (funcName === "print") {
-				return this.emitPrint(expr.arguments);
+			const fn = expr.base.name;
+			if (fn === "print") return this.emitPrint(expr.arguments);
+			if (fn === "tostring") {
+				const ap = this.visitExpression(expr.arguments[0]!);
+				const out = this.tmp();
+				this.builder.CreateCall(this.rt("luaot_tostring"), [out, ap]);
+				return out;
+			}
+			if (fn === "tonumber") {
+				const ap = this.visitExpression(expr.arguments[0]!);
+				const out = this.tmp();
+				this.builder.CreateCall(this.rt("luaot_tonumber"), [out, ap]);
+				return out;
 			}
 
-			// Look up user-defined function
-			const func = this.module.getFunction(funcName);
+			const func = this.module.getFunction(fn);
 			if (func) {
-				const args = expr.arguments.map((a) => this.visitExpression(a));
-				return this.builder.CreateCall(func, args, "calltmp");
+				const out = this.tmp();
+				const args: llvm.Value[] = [out];
+				for (const a of expr.arguments) args.push(this.visitExpression(a));
+				this.builder.CreateCall(func, args);
+				return out;
 			}
-
-			throw new Error(`Unknown function: ${funcName}`);
+			throw new Error(`Unknown function: ${fn}`);
 		}
+
+		if (expr.base.type === "MemberExpression") {
+			const me = expr.base as ast.MemberExpression;
+			if (me.base.type === "Identifier") {
+				const obj = (me.base as ast.Identifier).name;
+				const method = me.identifier.name;
+				if (obj === "os" && method === "clock") {
+					const out = this.tmp();
+					this.builder.CreateCall(this.rt("luaot_clock"), [out]);
+					return out;
+				}
+			}
+		}
+
+		if (expr.base.type === "FunctionDeclaration") {
+			const fd = expr.base as ast.FunctionDeclaration;
+			const anonName = `__anon_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+			const origId = fd.identifier;
+			(fd as any).identifier = { type: "Identifier", name: anonName };
+			this.visitFunctionDeclaration(fd);
+			(fd as any).identifier = origId;
+
+			const func = this.module.getFunction(anonName);
+			if (func) {
+				const out = this.tmp();
+				const args: llvm.Value[] = [out];
+				for (const a of expr.arguments) args.push(this.visitExpression(a));
+				this.builder.CreateCall(func, args);
+				return out;
+			}
+		}
+
 		throw new Error(`Unhandled call base: ${expr.base.type}`);
 	}
 
-	private emitPrint(args: ast.Expression[]): llvm.Value {
-		const printfFunc = this.module.getFunction("printf");
-		if (!printfFunc) throw new Error("printf not found");
+	private emitPrint(args: ast.Expression[]): llvm.AllocaInst {
+		const nargs = args.length;
+		const arrType = llvm.ArrayType.get(this.luaValueType, nargs);
+		const argsAlloca = this.builder.CreateAlloca(arrType, null, "pa");
 
-		for (const arg of args) {
-			const val = this.visitExpression(arg);
-			let formatStr: llvm.Value;
-
-			if (val.getType().isDoubleTy()) {
-				// Use %.14g for cleaner number output (matches Lua's default format)
-				formatStr = this.builder.CreateGlobalStringPtr("%.14g\n");
-			} else if (val.getType().isIntegerTy(1)) {
-				formatStr = this.builder.CreateGlobalStringPtr("%d\n");
-			} else if (val.getType().isPointerTy()) {
-				formatStr = this.builder.CreateGlobalStringPtr("%s\n");
-			} else {
-				formatStr = this.builder.CreateGlobalStringPtr("?\n");
-			}
-
-			this.builder.CreateCall(printfFunc, [formatStr, val]);
+		for (let i = 0; i < nargs; i++) {
+			const vp = this.visitExpression(args[i]!);
+			const loaded = this.builder.CreateLoad(this.luaValueType, vp, "pv");
+			const gep = this.builder.CreateInBoundsGEP(arrType, argsAlloca, [this.builder.getInt32(0), this.builder.getInt32(i)], `p${i}`);
+			this.builder.CreateStore(loaded, gep);
 		}
-		return llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0);
-	}
 
-	// ── Control Flow ──
+		const first = this.builder.CreateInBoundsGEP(arrType, argsAlloca, [this.builder.getInt32(0), this.builder.getInt32(0)], "ap");
+		this.builder.CreateCall(this.rt("luaot_print"), [first, this.builder.getInt32(nargs)]);
+		return this.makeNil();
+	}
 
 	private visitIfStatement(stmt: ast.IfStatement) {
 		const mergeBB = llvm.BasicBlock.Create(this.context, "ifcont", this.currentFunction!);
@@ -247,122 +378,106 @@ export class LLVMCodeGen {
 			if (!clause) continue;
 
 			if (clause.type === "IfClause" || clause.type === "ElseifClause") {
-				const condV = this.visitExpression(clause.condition);
-				let condBool = condV;
-				if (condV.getType().isDoubleTy()) {
-					condBool = this.builder.CreateFCmpONE(condV, llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0), "ifcond");
-				}
-
+				const condPtr = this.visitExpression(clause.condition);
+				const condBool = this.toBool(condPtr);
 				const thenBB = llvm.BasicBlock.Create(this.context, "then", this.currentFunction!);
-				const hasNextClause = i + 1 < stmt.clauses.length;
-				const elseBB = hasNextClause ? llvm.BasicBlock.Create(this.context, "else", this.currentFunction!) : mergeBB;
+				const hasNext = i + 1 < stmt.clauses.length;
+				const elseBB = hasNext ? llvm.BasicBlock.Create(this.context, "else", this.currentFunction!) : mergeBB;
 
 				this.builder.CreateCondBr(condBool, thenBB, elseBB);
-
 				this.builder.SetInsertPoint(thenBB);
 				this.visitStatements(clause.body);
-				// Only branch to merge if no terminator (i.e., no return statement)
-				const curBB = this.builder.GetInsertBlock();
-				if (curBB && !curBB.getTerminator()) {
-					this.builder.CreateBr(mergeBB);
-				}
-
-				if (hasNextClause) {
-					this.builder.SetInsertPoint(elseBB);
-				}
+				const cur = this.builder.GetInsertBlock();
+				if (cur && !cur.getTerminator()) this.builder.CreateBr(mergeBB);
+				if (hasNext) this.builder.SetInsertPoint(elseBB);
 			} else if (clause.type === "ElseClause") {
 				this.visitStatements(clause.body);
-				const curBB = this.builder.GetInsertBlock();
-				if (curBB && !curBB.getTerminator()) {
-					this.builder.CreateBr(mergeBB);
-				}
+				const cur = this.builder.GetInsertBlock();
+				if (cur && !cur.getTerminator()) this.builder.CreateBr(mergeBB);
 			}
 		}
-
 		this.builder.SetInsertPoint(mergeBB);
 	}
 
 	private visitWhileStatement(stmt: ast.WhileStatement) {
-		const loopCondBB = llvm.BasicBlock.Create(this.context, "loopcond", this.currentFunction!);
-		const loopBodyBB = llvm.BasicBlock.Create(this.context, "loopbody", this.currentFunction!);
-		const loopEndBB = llvm.BasicBlock.Create(this.context, "loopend", this.currentFunction!);
+		const condBB = llvm.BasicBlock.Create(this.context, "wcond", this.currentFunction!);
+		const bodyBB = llvm.BasicBlock.Create(this.context, "wbody", this.currentFunction!);
+		const endBB = llvm.BasicBlock.Create(this.context, "wend", this.currentFunction!);
 
-		this.builder.CreateBr(loopCondBB);
-		this.builder.SetInsertPoint(loopCondBB);
+		this.builder.CreateBr(condBB);
+		this.builder.SetInsertPoint(condBB);
+		const condPtr = this.visitExpression(stmt.condition);
+		this.builder.CreateCondBr(this.toBool(condPtr), bodyBB, endBB);
 
-		let condV = this.visitExpression(stmt.condition);
-		if (condV.getType().isDoubleTy()) {
-			condV = this.builder.CreateFCmpONE(condV, llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0), "whilecond");
-		}
-		this.builder.CreateCondBr(condV, loopBodyBB, loopEndBB);
-
-		this.builder.SetInsertPoint(loopBodyBB);
+		this.builder.SetInsertPoint(bodyBB);
 		this.visitStatements(stmt.body);
-		this.builder.CreateBr(loopCondBB);
-
-		this.builder.SetInsertPoint(loopEndBB);
+		this.builder.CreateBr(condBB);
+		this.builder.SetInsertPoint(endBB);
 	}
 
 	private visitForNumericStatement(stmt: ast.ForNumericStatement) {
 		const varName = stmt.variable.name;
 
-		const startVal = this.visitExpression(stmt.start);
-		const endVal = this.visitExpression(stmt.end);
-		const stepVal = stmt.step ? this.visitExpression(stmt.step) : llvm.ConstantFP.get(this.builder.getDoubleTy(), 1.0);
+		const startPtr = this.visitExpression(stmt.start);
+		const endPtr = this.visitExpression(stmt.end);
+		const stepPtr = stmt.step ? this.visitExpression(stmt.step) : this.makeNumber(1.0);
 
-		const alloca = this.builder.CreateAlloca(this.builder.getDoubleTy(), null, varName);
-		this.builder.CreateStore(startVal, alloca);
+		const endStore = this.alloc("end");
+		const stepStore = this.alloc("step");
+		let loaded = this.builder.CreateLoad(this.luaValueType, endPtr, "ev");
+		this.builder.CreateStore(loaded, endStore);
+		loaded = this.builder.CreateLoad(this.luaValueType, stepPtr, "sv");
+		this.builder.CreateStore(loaded, stepStore);
+
+		const iterVar = this.alloc(varName);
+		loaded = this.builder.CreateLoad(this.luaValueType, startPtr, "s");
+		this.builder.CreateStore(loaded, iterVar);
 
 		const oldVar = this.namedValues.get(varName);
-		this.namedValues.set(varName, alloca);
+		this.namedValues.set(varName, iterVar);
 
-		const loopCondBB = llvm.BasicBlock.Create(this.context, "forcond", this.currentFunction!);
-		const loopBodyBB = llvm.BasicBlock.Create(this.context, "forbody", this.currentFunction!);
-		const loopEndBB = llvm.BasicBlock.Create(this.context, "forend", this.currentFunction!);
+		const condBB = llvm.BasicBlock.Create(this.context, "fcond", this.currentFunction!);
+		const bodyBB = llvm.BasicBlock.Create(this.context, "fbody", this.currentFunction!);
+		const endBB = llvm.BasicBlock.Create(this.context, "fend", this.currentFunction!);
 
-		this.builder.CreateBr(loopCondBB);
-		this.builder.SetInsertPoint(loopCondBB);
+		this.builder.CreateBr(condBB);
+		this.builder.SetInsertPoint(condBB);
 
-		const curVal = this.builder.CreateLoad(this.builder.getDoubleTy(), alloca, varName);
-		const condV = this.builder.CreateFCmpOLE(curVal, endVal, "loopcond");
-		this.builder.CreateCondBr(condV, loopBodyBB, loopEndBB);
+		const cmpOut = this.tmp();
+		this.builder.CreateCall(this.rt("luaot_le"), [cmpOut, iterVar, endStore]);
+		this.builder.CreateCondBr(this.toBool(cmpOut), bodyBB, endBB);
 
-		this.builder.SetInsertPoint(loopBodyBB);
+		this.builder.SetInsertPoint(bodyBB);
+		const savedTempIdx = this.tempIdx;
 		this.visitStatements(stmt.body);
+		this.tempIdx = savedTempIdx;
 
-		// Reload current value, increment, store
-		const curVal2 = this.builder.CreateLoad(this.builder.getDoubleTy(), alloca, "cur");
-		const nextVal = this.builder.CreateFAdd(curVal2, stepVal, "nextvar");
-		this.builder.CreateStore(nextVal, alloca);
-		this.builder.CreateBr(loopCondBB);
+		const nextOut = this.tmp();
+		this.builder.CreateCall(this.rt("luaot_add"), [nextOut, iterVar, stepStore]);
+		loaded = this.builder.CreateLoad(this.luaValueType, nextOut, "nv");
+		this.builder.CreateStore(loaded, iterVar);
+		this.builder.CreateBr(condBB);
 
-		this.builder.SetInsertPoint(loopEndBB);
-
-		if (oldVar) {
-			this.namedValues.set(varName, oldVar);
-		} else {
-			this.namedValues.delete(varName);
-		}
+		this.builder.SetInsertPoint(endBB);
+		if (oldVar) this.namedValues.set(varName, oldVar);
+		else this.namedValues.delete(varName);
 	}
 
-	// ── Expressions ──
-
-	private visitExpression(expr: ast.Expression): llvm.Value {
+	private visitExpression(expr: ast.Expression): llvm.AllocaInst {
 		switch (expr.type) {
 			case "NumericLiteral":
-				return llvm.ConstantFP.get(this.builder.getDoubleTy(), (expr as ast.NumericLiteral).value);
+				return this.makeNumber((expr as ast.NumericLiteral).value);
 			case "BooleanLiteral":
-				return llvm.ConstantInt.get(this.builder.getInt1Ty(), (expr as ast.BooleanLiteral).value ? 1 : 0);
-			case "StringLiteral":
-				return this.builder.CreateGlobalStringPtr((expr as ast.StringLiteral).raw.replace(/(^["']|["']$)/g, ""));
+				return this.makeBoolean((expr as ast.BooleanLiteral).value);
+			case "StringLiteral": {
+				const raw = (expr as ast.StringLiteral).raw;
+				return this.makeString(raw.replace(/(^["']|["']$)/g, ""));
+			}
+			case "NilLiteral":
+				return this.makeNil();
 			case "Identifier": {
-				const name = (expr as ast.Identifier).name;
-				const value = this.namedValues.get(name);
-				if (!value) {
-					return llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0);
-				}
-				const type = value.getAllocatedType();
-				return this.builder.CreateLoad(type, value, name);
+				const v = this.namedValues.get((expr as ast.Identifier).name);
+				return v || this.makeNil();
 			}
 			case "BinaryExpression":
 				return this.visitBinaryExpression(expr as ast.BinaryExpression);
@@ -370,68 +485,96 @@ export class LLVMCodeGen {
 				return this.visitUnaryExpression(expr as ast.UnaryExpression);
 			case "CallExpression":
 				return this.visitCallExpression(expr as ast.CallExpression);
+			case "TableConstructorExpression":
+				return this.visitTableConstructor(expr as ast.TableConstructorExpression);
+			case "IndexExpression": {
+				const ie = expr as ast.IndexExpression;
+				const tp = this.visitExpression(ie.base);
+				const kp = this.visitExpression(ie.index);
+				const out = this.tmp();
+				this.builder.CreateCall(this.rt("luaot_table_get"), [out, tp, kp]);
+				return out;
+			}
+			case "MemberExpression": {
+				const me = expr as ast.MemberExpression;
+				if (me.base.type === "Identifier" && (me.base as ast.Identifier).name === "os" && me.identifier.name === "clock") {
+					const out = this.tmp();
+					this.builder.CreateCall(this.rt("luaot_clock"), [out]);
+					return out;
+				}
+				return this.makeNil();
+			}
+			case "FunctionDeclaration":
+				return this.makeNil();
 			default:
 				throw new Error(`Unhandled expression type: ${expr.type}`);
 		}
 	}
 
-	private visitBinaryExpression(expr: ast.BinaryExpression): llvm.Value {
-		const left = this.visitExpression(expr.left);
-		const right = this.visitExpression(expr.right);
-
-		if (left.getType().isDoubleTy() && right.getType().isDoubleTy()) {
-			switch (expr.operator) {
-				case "+":
-					return this.builder.CreateFAdd(left, right, "addtmp");
-				case "-":
-					return this.builder.CreateFSub(left, right, "subtmp");
-				case "*":
-					return this.builder.CreateFMul(left, right, "multmp");
-				case "/":
-					return this.builder.CreateFDiv(left, right, "divtmp");
-				case "%":
-					return this.builder.CreateFRem(left, right, "modtmp");
-				case "==":
-					return this.builder.CreateFCmpOEQ(left, right, "eqtmp");
-				case "~=":
-					return this.builder.CreateFCmpONE(left, right, "netmp");
-				case "<":
-					return this.builder.CreateFCmpOLT(left, right, "lttmp");
-				case "<=":
-					return this.builder.CreateFCmpOLE(left, right, "letmp");
-				case ">":
-					return this.builder.CreateFCmpOGT(left, right, "gttmp");
-				case ">=":
-					return this.builder.CreateFCmpOGE(left, right, "getmp");
-				case "^": {
-					// Power operator — call llvm.pow.f64
-					const powType = llvm.FunctionType.get(this.builder.getDoubleTy(), [this.builder.getDoubleTy(), this.builder.getDoubleTy()], false);
-					let powFunc = this.module.getFunction("llvm.pow.f64");
-					if (!powFunc) {
-						powFunc = llvm.Function.Create(powType, llvm.Function.LinkageTypes.ExternalLinkage, "llvm.pow.f64", this.module);
-					}
-					return this.builder.CreateCall(powFunc, [left, right], "powtmp");
-				}
-				default:
-					throw new Error(`Unhandled operator: ${expr.operator}`);
-			}
+	private visitBinaryExpression(expr: ast.BinaryExpression): llvm.AllocaInst {
+		const lp = this.visitExpression(expr.left);
+		const rp = this.visitExpression(expr.right);
+		const opMap: Record<string, string> = {
+			"+": "luaot_add",
+			"-": "luaot_sub",
+			"*": "luaot_mul",
+			"/": "luaot_div",
+			"%": "luaot_mod",
+			"^": "luaot_pow",
+			"==": "luaot_eq",
+			"~=": "luaot_neq",
+			"<": "luaot_lt",
+			"<=": "luaot_le",
+			">": "luaot_gt",
+			">=": "luaot_ge",
+			"..": "luaot_concat",
+		};
+		const rtName = opMap[expr.operator];
+		if (rtName) {
+			const out = this.tmp();
+			this.builder.CreateCall(this.rt(rtName), [out, lp, rp]);
+			return out;
 		}
-
-		throw new Error(`Binary operation on non-double types is not fully supported`);
+		throw new Error(`Unhandled operator: ${expr.operator}`);
 	}
 
-	private visitUnaryExpression(expr: ast.UnaryExpression): llvm.Value {
-		const arg = this.visitExpression(expr.argument);
+	private visitUnaryExpression(expr: ast.UnaryExpression): llvm.AllocaInst {
+		const ap = this.visitExpression(expr.argument);
+		const out = this.tmp();
 		switch (expr.operator) {
 			case "-":
-				return this.builder.CreateFNeg(arg, "negtmp");
+				this.builder.CreateCall(this.rt("luaot_neg"), [out, ap]);
+				return out;
 			case "not":
-				if (arg.getType().isDoubleTy()) {
-					return this.builder.CreateFCmpOEQ(arg, llvm.ConstantFP.get(this.builder.getDoubleTy(), 0.0), "nottmp");
-				}
-				return this.builder.CreateNot(arg, "nottmp");
+				this.builder.CreateCall(this.rt("luaot_not"), [out, ap]);
+				return out;
+			case "#":
+				return this.makeNumber(0);
 			default:
 				throw new Error(`Unhandled unary operator: ${expr.operator}`);
 		}
+	}
+
+	private visitTableConstructor(expr: ast.TableConstructorExpression): llvm.AllocaInst {
+		const ta = this.alloc("table");
+		this.builder.CreateCall(this.rt("luaot_table_new"), [ta]);
+		for (let i = 0; i < expr.fields.length; i++) {
+			const field = expr.fields[i];
+			if (!field) continue;
+			if (field.type === "TableKeyString") {
+				const kp = this.makeString(field.key.name);
+				const vp = this.visitExpression(field.value);
+				this.builder.CreateCall(this.rt("luaot_table_set"), [ta, kp, vp]);
+			} else if (field.type === "TableKey") {
+				const kp = this.visitExpression(field.key);
+				const vp = this.visitExpression(field.value);
+				this.builder.CreateCall(this.rt("luaot_table_set"), [ta, kp, vp]);
+			} else if (field.type === "TableValue") {
+				const kp = this.makeNumber(i + 1);
+				const vp = this.visitExpression(field.value);
+				this.builder.CreateCall(this.rt("luaot_table_set"), [ta, kp, vp]);
+			}
+		}
+		return ta;
 	}
 }

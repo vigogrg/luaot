@@ -2,7 +2,11 @@ import { parseLua } from "./parser";
 import { LLVMCodeGen } from "./codegen";
 import llvm from "llvm-bindings";
 import fs from "fs";
+import path from "path";
 import { execSync } from "child_process";
+
+const RUNTIME_DIR = path.join(import.meta.dirname, "..", "runtime");
+const RUNTIME_C = path.join(RUNTIME_DIR, "runtime.c");
 
 export function compile(inputCode: string, outputFile: string) {
 	const ast = parseLua(inputCode);
@@ -12,26 +16,24 @@ export function compile(inputCode: string, outputFile: string) {
 
 	if (llvm.verifyModule(codeGen.module)) {
 		console.error("LLVM Module verification failed");
-		codeGen.module.print();
+		const ir = codeGen.module.print();
+		console.error(ir);
 		process.exit(1);
 	}
 
 	const irPath = outputFile + ".ll";
 
-	// In llvm-bindings, you can print IR to string and write it manually
-	// Fallback if print() with arg doesn't work depending on bindings version
 	try {
 		const ir = codeGen.module.print();
 		fs.writeFileSync(irPath, ir);
 	} catch {
-		// Assume fallback
-		console.warn("Could not print module to string, trying direct file print");
-		// ... handled manually
+		console.error("Could not write IR file");
+		process.exit(1);
 	}
 
-	// Call clang
+	// Compile and link with the C runtime
 	try {
-		execSync(`clang -O3 -Wno-override-module -o ${outputFile} ${irPath}`, { stdio: "inherit" });
+		execSync(`clang -O3 -Wno-override-module -o ${outputFile} ${irPath} ${RUNTIME_C} -lm`, { stdio: "inherit" });
 	} catch (e) {
 		console.error("Failed to compile with clang");
 		process.exit(1);
