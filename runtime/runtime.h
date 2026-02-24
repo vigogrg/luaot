@@ -55,4 +55,8 @@ void luaot_table_set(LuaValue* table, LuaValue* key, LuaValue* value);
 
 int luaot_is_truthy(LuaValue* val);
 
+void luaot_len(LuaValue* out, LuaValue* val);
+void luaot_math_floor(LuaValue* out, LuaValue* val);
+void luaot_math_pi(LuaValue* out);
+
 #endif

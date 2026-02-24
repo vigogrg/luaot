@@ -35,7 +35,14 @@ function runBenchmark(luaFile: string): BenchResult {
 	const binPath = path.join(TMP_DIR, name);
 
 	// Compile with LuaOT
-	compile(code, binPath);
+	compile(code, {
+		outputFile: binPath,
+		optLevel: "3",
+		emitAssembly: false,
+		emitIR: false,
+		emitObj: false,
+		verbose: false,
+	});
 
 	// Warm-up run (ignore results)
 	try {

@@ -9,7 +9,14 @@ const TMP_DIR = path.join(import.meta.dirname, ".tmp_test");
 
 function compileAndRun(luaCode: string): string {
 	const outputBin = path.join(TMP_DIR, `test_${Date.now()}_${Math.random().toString(36).slice(2)}`);
-	compile(luaCode, outputBin);
+	compile(luaCode, {
+		outputFile: outputBin,
+		optLevel: "3",
+		emitAssembly: false,
+		emitIR: false,
+		emitObj: false,
+		verbose: false,
+	});
 	const result = execSync(outputBin, { encoding: "utf-8" });
 	fs.unlinkSync(outputBin);
 	return result.trim();

@@ -214,3 +214,24 @@ void luaot_table_get(LuaValue* out, LuaValue* table, LuaValue* key) {
     }
     luaot_nil(out);
 }
+
+void luaot_len(LuaValue* out, LuaValue* val) {
+    if (val->type == LUA_TSTRING) {
+        luaot_number(out, (double)strlen(val->data.string));
+        return;
+    }
+    if (val->type == LUA_TTABLE) {
+        LuaTable* t = (LuaTable*)val->data.table;
+        luaot_number(out, (double)t->size);
+        return;
+    }
+    luaot_number(out, 0);
+}
+
+void luaot_math_floor(LuaValue* out, LuaValue* val) {
+    luaot_number(out, floor(to_number(val)));
+}
+
+void luaot_math_pi(LuaValue* out) {
+    luaot_number(out, 3.14159265358979323846);
+}
