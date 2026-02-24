@@ -66,6 +66,10 @@ export function compile(inputCode: string, options: CompileOptions) {
 	const flags: string[] = [];
 	flags.push(`-O${options.optLevel}`);
 	flags.push("-Wno-override-module");
+	flags.push("-flto");
+	if (!options.target) {
+		flags.push("-march=native");
+	}
 
 	if (options.target) {
 		flags.push(`--target=${options.target}`);

@@ -6,6 +6,9 @@
 #include <time.h>
 
 #define TABLE_INIT_CAPACITY 64
+#define HOT __attribute__((always_inline)) inline
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 typedef struct TableEntry {
     char* key;
@@ -19,7 +22,7 @@ typedef struct LuaTable {
     int size;
 } LuaTable;
 
-static unsigned int hash_string(const char* str, int capacity) {
+static HOT unsigned int hash_string(const char* restrict str, int capacity) {
     unsigned int hash = 5381;
     int c;
     while ((c = *str++))
@@ -27,48 +30,48 @@ static unsigned int hash_string(const char* str, int capacity) {
     return hash % capacity;
 }
 
-void luaot_nil(LuaValue* out) {
+HOT void luaot_nil(LuaValue* restrict out) {
     out->type = LUA_TNIL;
     out->data.number = 0;
 }
 
-void luaot_number(LuaValue* out, double n) {
+HOT void luaot_number(LuaValue* restrict out, double n) {
     out->type = LUA_TNUMBER;
     out->data.number = n;
 }
 
-void luaot_string(LuaValue* out, const char* s) {
+HOT void luaot_string(LuaValue* restrict out, const char* s) {
     out->type = LUA_TSTRING;
     out->data.string = s;
 }
 
-void luaot_boolean(LuaValue* out, int b) {
+HOT void luaot_boolean(LuaValue* restrict out, int b) {
     out->type = LUA_TBOOLEAN;
     out->data.boolean = b;
 }
 
-static double to_number(LuaValue* a) {
-    if (a->type == LUA_TNUMBER) return a->data.number;
+static HOT double to_number(const LuaValue* restrict a) {
+    if (LIKELY(a->type == LUA_TNUMBER)) return a->data.number;
     if (a->type == LUA_TSTRING) return atof(a->data.string);
     return 0.0;
 }
 
-int luaot_is_truthy(LuaValue* val) {
+HOT int luaot_is_truthy(const LuaValue* restrict val) {
     if (val->type == LUA_TNIL) return 0;
     if (val->type == LUA_TBOOLEAN) return val->data.boolean;
     return 1;
 }
 
-void luaot_add(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, to_number(a) + to_number(b)); }
-void luaot_sub(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, to_number(a) - to_number(b)); }
-void luaot_mul(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, to_number(a) * to_number(b)); }
-void luaot_div(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, to_number(a) / to_number(b)); }
-void luaot_mod(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, fmod(to_number(a), to_number(b))); }
-void luaot_pow(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_number(out, pow(to_number(a), to_number(b))); }
-void luaot_neg(LuaValue* out, LuaValue* a) { luaot_number(out, -to_number(a)); }
-void luaot_not(LuaValue* out, LuaValue* a) { luaot_boolean(out, !luaot_is_truthy(a)); }
+HOT void luaot_add(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, to_number(a) + to_number(b)); }
+HOT void luaot_sub(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, to_number(a) - to_number(b)); }
+HOT void luaot_mul(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, to_number(a) * to_number(b)); }
+HOT void luaot_div(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, to_number(a) / to_number(b)); }
+HOT void luaot_mod(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, fmod(to_number(a), to_number(b))); }
+HOT void luaot_pow(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_number(out, pow(to_number(a), to_number(b))); }
+HOT void luaot_neg(LuaValue* restrict out, const LuaValue* restrict a) { luaot_number(out, -to_number(a)); }
+HOT void luaot_not(LuaValue* restrict out, const LuaValue* restrict a) { luaot_boolean(out, !luaot_is_truthy(a)); }
 
-void luaot_eq(LuaValue* out, LuaValue* a, LuaValue* b) {
+HOT void luaot_eq(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) {
     if (a->type != b->type) { luaot_boolean(out, 0); return; }
     switch (a->type) {
         case LUA_TNUMBER:  luaot_boolean(out, a->data.number == b->data.number); return;
@@ -78,28 +81,28 @@ void luaot_eq(LuaValue* out, LuaValue* a, LuaValue* b) {
         default:           luaot_boolean(out, a->data.table == b->data.table); return;
     }
 }
-void luaot_neq(LuaValue* out, LuaValue* a, LuaValue* b) {
+HOT void luaot_neq(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) {
     luaot_eq(out, a, b);
     luaot_boolean(out, !out->data.boolean);
 }
-void luaot_lt(LuaValue* out, LuaValue* a, LuaValue* b) {
-    if (a->type == LUA_TNUMBER && b->type == LUA_TNUMBER)
+HOT void luaot_lt(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) {
+    if (LIKELY(a->type == LUA_TNUMBER && b->type == LUA_TNUMBER))
         { luaot_boolean(out, a->data.number < b->data.number); return; }
     if (a->type == LUA_TSTRING && b->type == LUA_TSTRING)
         { luaot_boolean(out, strcmp(a->data.string, b->data.string) < 0); return; }
     luaot_boolean(out, 0);
 }
-void luaot_le(LuaValue* out, LuaValue* a, LuaValue* b) {
-    if (a->type == LUA_TNUMBER && b->type == LUA_TNUMBER)
+HOT void luaot_le(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) {
+    if (LIKELY(a->type == LUA_TNUMBER && b->type == LUA_TNUMBER))
         { luaot_boolean(out, a->data.number <= b->data.number); return; }
     if (a->type == LUA_TSTRING && b->type == LUA_TSTRING)
         { luaot_boolean(out, strcmp(a->data.string, b->data.string) <= 0); return; }
     luaot_boolean(out, 0);
 }
-void luaot_gt(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_lt(out, b, a); }
-void luaot_ge(LuaValue* out, LuaValue* a, LuaValue* b) { luaot_le(out, b, a); }
+HOT void luaot_gt(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_lt(out, b, a); }
+HOT void luaot_ge(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) { luaot_le(out, b, a); }
 
-static const char* value_to_cstr(LuaValue* val) {
+static const char* value_to_cstr(const LuaValue* restrict val) {
     if (val->type == LUA_TSTRING) return val->data.string;
     if (val->type == LUA_TNUMBER) {
         char* buf = (char*)malloc(64);
@@ -111,7 +114,7 @@ static const char* value_to_cstr(LuaValue* val) {
     return "table";
 }
 
-void luaot_concat(LuaValue* out, LuaValue* a, LuaValue* b) {
+void luaot_concat(LuaValue* restrict out, const LuaValue* restrict a, const LuaValue* restrict b) {
     const char* sa = value_to_cstr(a);
     const char* sb = value_to_cstr(b);
     size_t la = strlen(sa);
@@ -123,7 +126,7 @@ void luaot_concat(LuaValue* out, LuaValue* a, LuaValue* b) {
     luaot_string(out, result);
 }
 
-void luaot_print(LuaValue* args, int nargs) {
+void luaot_print(const LuaValue* args, int nargs) {
     for (int i = 0; i < nargs; i++) {
         if (i > 0) putchar('\t');
         fputs(value_to_cstr(&args[i]), stdout);
@@ -131,19 +134,19 @@ void luaot_print(LuaValue* args, int nargs) {
     putchar('\n');
 }
 
-void luaot_tostring(LuaValue* out, LuaValue* val) {
+void luaot_tostring(LuaValue* restrict out, const LuaValue* restrict val) {
     luaot_string(out, value_to_cstr(val));
 }
 
-void luaot_tonumber(LuaValue* out, LuaValue* val) {
+void luaot_tonumber(LuaValue* restrict out, const LuaValue* restrict val) {
     luaot_number(out, to_number(val));
 }
 
-void luaot_clock(LuaValue* out) {
+void luaot_clock(LuaValue* restrict out) {
     luaot_number(out, (double)clock() / CLOCKS_PER_SEC);
 }
 
-void luaot_table_new(LuaValue* out) {
+void luaot_table_new(LuaValue* restrict out) {
     LuaTable* t = (LuaTable*)calloc(1, sizeof(LuaTable));
     t->capacity = TABLE_INIT_CAPACITY;
     t->size = 0;
@@ -170,8 +173,8 @@ static void table_resize(LuaTable* t) {
     t->capacity = new_cap;
 }
 
-void luaot_table_set(LuaValue* table, LuaValue* key, LuaValue* value) {
-    if (table->type != LUA_TTABLE) return;
+void luaot_table_set(LuaValue* restrict table, LuaValue* restrict key, LuaValue* restrict value) {
+    if (UNLIKELY(table->type != LUA_TTABLE)) return;
     LuaTable* t = (LuaTable*)table->data.table;
     const char* skey = value_to_cstr(key);
     unsigned int h = hash_string(skey, t->capacity);
@@ -185,7 +188,7 @@ void luaot_table_set(LuaValue* table, LuaValue* key, LuaValue* value) {
         entry = entry->next;
     }
 
-    if (t->size >= t->capacity * 3 / 4) {
+    if (UNLIKELY(t->size >= t->capacity * 3 / 4)) {
         table_resize(t);
         h = hash_string(skey, t->capacity);
     }
@@ -198,8 +201,8 @@ void luaot_table_set(LuaValue* table, LuaValue* key, LuaValue* value) {
     t->size++;
 }
 
-void luaot_table_get(LuaValue* out, LuaValue* table, LuaValue* key) {
-    if (table->type != LUA_TTABLE) { luaot_nil(out); return; }
+void luaot_table_get(LuaValue* restrict out, LuaValue* restrict table, LuaValue* restrict key) {
+    if (UNLIKELY(table->type != LUA_TTABLE)) { luaot_nil(out); return; }
     LuaTable* t = (LuaTable*)table->data.table;
     const char* skey = value_to_cstr(key);
     unsigned int h = hash_string(skey, t->capacity);
@@ -215,7 +218,7 @@ void luaot_table_get(LuaValue* out, LuaValue* table, LuaValue* key) {
     luaot_nil(out);
 }
 
-void luaot_len(LuaValue* out, LuaValue* val) {
+HOT void luaot_len(LuaValue* restrict out, const LuaValue* restrict val) {
     if (val->type == LUA_TSTRING) {
         luaot_number(out, (double)strlen(val->data.string));
         return;
@@ -228,10 +231,10 @@ void luaot_len(LuaValue* out, LuaValue* val) {
     luaot_number(out, 0);
 }
 
-void luaot_math_floor(LuaValue* out, LuaValue* val) {
+HOT void luaot_math_floor(LuaValue* restrict out, const LuaValue* restrict val) {
     luaot_number(out, floor(to_number(val)));
 }
 
-void luaot_math_pi(LuaValue* out) {
+HOT void luaot_math_pi(LuaValue* restrict out) {
     luaot_number(out, 3.14159265358979323846);
 }
