@@ -6,3 +6,4 @@ a.out
 .tmp_test/
 .tmp_bench/
 out_test
+.DS_Store
