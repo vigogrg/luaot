@@ -886,7 +886,7 @@ export class LLVMCodeGen {
 			}
 
 			// Inline comparisons for known numbers
-			const cmpOps: Record<string, llvm.FCmpInst.Predicate> = {
+			const cmpOps: Record<string, number> = {
 				"==": 1, // OEQ
 				"~=": 6, // UNE
 				"<": 2, // OLT

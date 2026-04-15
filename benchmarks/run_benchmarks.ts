@@ -46,7 +46,7 @@ function runBenchmark(luaFile: string): BenchResult {
 
 	// Warm-up run (ignore results)
 	try {
-		execSync(`lua ${luaFile}`, { encoding: "utf-8" });
+		execSync(`luajit ${luaFile}`, { encoding: "utf-8" });
 	} catch {}
 	try {
 		execSync(binPath, { encoding: "utf-8" });
